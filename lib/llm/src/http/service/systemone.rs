@@ -24,8 +24,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{
     decision_lifecycle::{self, run_until_killed, spawn_blocking_with_permit},
-    disconnect::create_connection_monitor,
-    metrics::{CancellationLabels, Endpoint, Metrics, SystemOnePhase},
     service_v2,
 };
 use crate::{
@@ -43,6 +41,10 @@ use crate::{
             parse_candidate_scores,
         },
     },
+};
+use dynamo_http_server::{
+    disconnect::create_connection_monitor,
+    metrics::{CancellationLabels, Endpoint, Metrics, SystemOnePhase},
 };
 
 #[path = "systemone/abort.rs"]
@@ -747,6 +749,7 @@ fn bind_native(
         kv_cache_block_size,
         lora_name: None,
         tower_connector_lora_enabled: false,
+        supports_content_parts: false,
     })
     .map_err(|error| anyhow::anyhow!(error.message))
 }
