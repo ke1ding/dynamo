@@ -36,7 +36,6 @@ areas:
   - lib/lora/
   - lib/frontend/preprocessor/src/lib.rs
   - lib/frontend/preprocessor/src/
-  - lib/frontend/preprocessor/src/tools/
   - lib/frontend/protocols/
   - lib/frontend/protocols/src/lib.rs
   - lib/frontend/protocols/src/
@@ -233,6 +232,7 @@ areas:
   - examples/custom_backend/
   - lib/backends/common/
   - lib/backends/common/examples/
+  - lib/backends/plugins/
   - lib/sidecar/dynamo-sidecar
   - lib/sidecar/README.md
   - lib/sidecar/SUPPORT_NOTES.md
@@ -248,6 +248,7 @@ areas:
   - lib/frontend/preprocessor/
   - lib/frontend/preprocessor/src/backend.rs
   - lib/router/state-sync/
+  - lib/router/state-sync-core/
   - lib/frontend/llm/benches/
   - lib/frontend/llm/src/bin/
   - lib/frontend/discovery/
@@ -313,6 +314,7 @@ areas:
 - label: fault-tolerance
   github_team: '@ai-dynamo/dynamo-fault-tolerance-codeowners'
   path_globs:
+  - lib/ft-controller/
   - tests/fault_tolerance/
   - tests/fault_tolerance/cancellation/
   - tests/fault_tolerance/deploy/
@@ -549,6 +551,7 @@ areas:
   - dev/observability/xpu_smi_exporter.py
   - tests/router/test_router_e2e_with_vllm_xpu.py
   - tests/serve/multimodal_profiles/vllm_xpu.py
+  - tests/serve/test_sglang_xpu.py
   - tests/serve/test_vllm_xpu.py
 required_owners:
 - glob: components/src/dynamo/planner/connectors/clients/kubernetes_api.py
@@ -561,6 +564,8 @@ shared:
 - glob: Cargo.lock
   owners:
   - ops
+  - frontend
+  - router
   - runtime
 - glob: Cargo.toml
   owners:
@@ -1345,15 +1350,18 @@ shared:
   owners:
   - runtime
   - sidecar
-- glob: tests/deploy/
-  owners:
-  - ops
-  - operator
 - glob: tests/deploy/test_dynamocheckpoint.py
   owners:
-  - ops
   - operator
   - gms
+- glob: tests/deploy/test_vcluster_kubectl.py
+  owners:
+  - ops
+  - operator
+- glob: tests/deploy/vcluster_utils.py
+  owners:
+  - ops
+  - operator
 - glob: tests/fault_tolerance/cancellation/utils.py
   owners:
   - fault-tolerance
@@ -1683,14 +1691,20 @@ shared:
   - xpu
   - ops
   - backend-vllm
+  - backend-sglang
 - glob: .github/workflows/xpu-ci.yaml
   owners:
   - xpu
   - ops
   - backend-vllm
+  - backend-sglang
 - glob: examples/backends/vllm/**/xpu/**
   owners:
   - backend-vllm
+  - xpu
+- glob: examples/backends/sglang/**/xpu/**
+  owners:
+  - backend-sglang
   - xpu
 - glob: tests/router/test_router_e2e_with_vllm_xpu.py
   owners:
@@ -1702,6 +1716,11 @@ shared:
   - runtime
   - xpu
   - backend-vllm
+- glob: tests/serve/test_sglang_xpu.py
+  owners:
+  - runtime
+  - xpu
+  - backend-sglang
 - glob: dev/observability/*xpu*
   owners:
   - xpu
