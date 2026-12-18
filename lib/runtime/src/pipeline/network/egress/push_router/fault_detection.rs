@@ -73,6 +73,7 @@ pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     ];
     // Pre-stream request rejections can carry an outer CannotConnect wrapper.
     // A `Conflict` is a worker refusing a request id it is still serving.
+    // `PayloadTooLarge` is a size limit the worker enforced on this request.
     !is_worker_overloaded(err)
         && match_error_chain(
             err,
@@ -80,32 +81,33 @@ pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
             &[
                 ErrorType::InvalidRequest,
                 ErrorType::InvalidArgument,
+                ErrorType::PayloadTooLarge,
                 ErrorType::Backend(BackendError::InvalidArgument),
                 ErrorType::Conflict,
             ],
         )
 }
 
-/// Read the backend response inactivity timeout from the environment.
-/// Reuses `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS` — the same env var
-/// as the HTTP-layer safety net in `disconnect.rs`.
-pub(super) fn response_inactivity_timeout() -> Option<std::time::Duration> {
-    use crate::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS;
-    std::env::var(DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS)
+fn parse_timeout_env(var: &str) -> Option<std::time::Duration> {
+    std::env::var(var)
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&secs| secs > 0)
         .map(std::time::Duration::from_secs)
 }
 
+/// Read the backend response inactivity timeout from the environment.
+/// Reuses `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS` — the same env var
+/// as the HTTP-layer safety net in `disconnect.rs`.
+pub(super) fn response_inactivity_timeout() -> Option<std::time::Duration> {
+    parse_timeout_env(crate::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS)
+}
+
 /// Read the response-stream establish timeout from the environment.
 pub(super) fn response_stream_establish_timeout() -> Option<std::time::Duration> {
-    use crate::config::environment_names::response_plane::DYN_RESPONSE_STREAM_ESTABLISH_TIMEOUT_SECS;
-    std::env::var(DYN_RESPONSE_STREAM_ESTABLISH_TIMEOUT_SECS)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&secs| secs > 0)
-        .map(std::time::Duration::from_secs)
+    parse_timeout_env(
+        crate::config::environment_names::response_plane::DYN_RESPONSE_STREAM_ESTABLISH_TIMEOUT_SECS,
+    )
 }
 
 impl<T, U> PushRouter<T, U>
@@ -160,6 +162,62 @@ where
             .into())
     }
 
+    fn handle_pre_stream_error(
+        &self,
+        err: &(dyn std::error::Error + 'static),
+        instance_id: u64,
+        route_span: &tracing::Span,
+    ) {
+        record_route_error(route_span, err);
+        if !self.fault_detection_enabled {
+            return;
+        }
+        // Overload first: a worker's refusal arrives as the cause of a
+        // pre-stream `CannotConnect`, which on its own would report a healthy
+        // worker down.
+        if let Some(refusal) = worker_overload(err) {
+            match refusal.error_type() {
+                // Backpressure from one DP rank. The worker's other ranks may
+                // still have room, which a lease on the whole worker would
+                // withhold.
+                ErrorType::WorkerRankOverloaded(dp_rank) => tracing::debug!(
+                    instance_id,
+                    dp_rank,
+                    class = %refusal.class(),
+                    reason = %refusal.reason(),
+                    "Leaving instance routable: overload is limited to one DP rank"
+                ),
+                _ if self.router_mode.is_direct_routing() => tracing::debug!(
+                    instance_id,
+                    class = %refusal.class(),
+                    reason = %refusal.reason(),
+                    "Leaving instance routable in direct mode; returning refusal to caller"
+                ),
+                // Backpressure: the worker said "my queue is full, retry later".
+                // A bounded lease prevents an immediate retry loop. Fresh monitor
+                // data clears the lease early. Lease expiry permits a recovery
+                // probe when load events remain unchanged. This is not a fault
+                // quarantine.
+                _ => {
+                    tracing::debug!(
+                        instance_id,
+                        class = %refusal.class(),
+                        reason = %refusal.reason(),
+                        "Marking instance overloaded due to backpressure"
+                    );
+                    self.client.mark_overloaded_immediate(instance_id);
+                }
+            }
+        } else if is_inhibited(err) {
+            tracing::debug!(
+                instance_id,
+                error_type = ?error_type_from_chain(err),
+                "Reporting instance down due to error"
+            );
+            self.client.report_instance_down(instance_id);
+        }
+    }
+
     /// Wrap a dispatched stream with fault detection + inactivity timeout.
     /// `is_inhibited` errors trigger `report_instance_down`; the timeout
     /// (driven by `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS`) yields a synthetic
@@ -173,53 +231,7 @@ where
         let stream = match stream {
             Ok(stream) => stream,
             Err(err) => {
-                record_route_error(&route_span, err.as_ref());
-                if self.fault_detection_enabled {
-                    // Overload first: a worker's refusal arrives as the cause
-                    // of a pre-stream `CannotConnect`, which on its own would
-                    // report a healthy worker down.
-                    if let Some(refusal) = worker_overload(err.as_ref()) {
-                        match refusal.error_type() {
-                            // Backpressure from one DP rank. The worker's other
-                            // ranks may still have room, which a lease on the
-                            // whole worker would withhold.
-                            ErrorType::WorkerRankOverloaded(dp_rank) => tracing::debug!(
-                                instance_id,
-                                dp_rank,
-                                class = %refusal.class(),
-                                reason = %refusal.reason(),
-                                "Leaving instance routable: overload is limited to one DP rank"
-                            ),
-                            _ if self.router_mode.is_direct_routing() => tracing::debug!(
-                                instance_id,
-                                class = %refusal.class(),
-                                reason = %refusal.reason(),
-                                "Leaving instance routable in direct mode; returning refusal to caller"
-                            ),
-                            // Backpressure: the worker said "my queue is full,
-                            // retry later". A bounded lease prevents an immediate
-                            // retry loop. Fresh monitor data clears the lease early.
-                            // Lease expiry permits a recovery probe when load events
-                            // remain unchanged. This is not a fault quarantine.
-                            _ => {
-                                tracing::debug!(
-                                    instance_id,
-                                    class = %refusal.class(),
-                                    reason = %refusal.reason(),
-                                    "Marking instance overloaded due to backpressure"
-                                );
-                                self.client.mark_overloaded_immediate(instance_id);
-                            }
-                        }
-                    } else if is_inhibited(err.as_ref()) {
-                        tracing::debug!(
-                            instance_id,
-                            error_type = ?error_type_from_chain(err.as_ref()),
-                            "Reporting instance down due to error"
-                        );
-                        self.client.report_instance_down(instance_id);
-                    }
-                }
+                self.handle_pre_stream_error(err.as_ref(), instance_id, &route_span);
                 return Err(err);
             }
         };
@@ -259,7 +271,7 @@ where
                                     None => break,
                                 }
                             }
-                            _ = tokio::time::sleep(timeout) => {
+                            () = tokio::time::sleep(timeout) => {
                                 tracing::warn!(
                                     instance_id,
                                     timeout_secs = timeout.as_secs(),
@@ -267,8 +279,8 @@ where
                                 );
                                 client_for_timeout.report_instance_down(instance_id);
                                 yield U::from_err(
-                                    crate::error::DynamoError::builder()
-                                        .error_type(crate::error::ErrorType::ResponseTimeout)
+                                    DynamoError::builder()
+                                        .error_type(ErrorType::ResponseTimeout)
                                         .message("backend response inactivity timeout")
                                         .build()
                                 );
@@ -341,6 +353,22 @@ mod tests {
             .message("Server unavailable: unknown endpoint a/generate")
             .build();
         assert!(is_inhibited(&err));
+    }
+
+    /// A size rejection is the request's fault, not the worker's, whether it
+    /// arrives on its own or as the cause of a pre-stream `CannotConnect`.
+    #[test]
+    fn size_rejection_never_quarantines_the_worker() {
+        use crate::pipeline::network::egress::tcp_client::max_message_size_error;
+
+        let rejection = || max_message_size_error(std::io::Error::other("7315 bytes"));
+        assert!(!is_inhibited(&rejection()));
+        let wrapped = DynamoError::builder()
+            .error_type(ErrorType::CannotConnect)
+            .message("Worker generate() failed before response stream")
+            .cause(rejection())
+            .build();
+        assert!(!is_inhibited(&wrapped));
     }
 
     #[test]
@@ -645,6 +673,11 @@ mod tests {
             ),
             (ErrorType::Conflict, ErrorType::CannotConnect, false),
             (ErrorType::NotImplemented, ErrorType::NotImplemented, false),
+            (
+                ErrorType::PayloadTooLarge,
+                ErrorType::PayloadTooLarge,
+                false,
+            ),
             (ErrorType::Internal, ErrorType::CannotConnect, true),
             (
                 ErrorType::Backend(BackendError::Unknown),
